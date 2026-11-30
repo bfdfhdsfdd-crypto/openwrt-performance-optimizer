@@ -5,14 +5,17 @@
 
 set -eu
 
-VERSION="2.0.0"
+VERSION="2.1.0"
 BACKUP_DIR="/root/backup-openwrt-optimizer-$(date +%Y%m%d-%H%M%S)"
 LOG_FILE="/var/log/openwrt-optimizer.log"
 SYSCTL_FILE="/etc/sysctl.d/99-openwrt-performance.conf"
 STARTUP_FILE="/etc/init.d/openwrt-performance"
+PROFILE_FILE="/etc/openwrt-performance.conf"
 RELEASE_FILE="/etc/openwrt_release"
 FORCE_INSTALL="${FORCE_INSTALL:-0}"
-DRY_RUN="${DRY_RUN:-0}"
+PROFILE="balanced"
+FLOW_OFFLOADING="preserve"
+STORAGE_READ_AHEAD=128
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -49,15 +52,17 @@ show_help() {
 Usage: ./install.sh [OPTIONS]
 
 Options:
-  --check    Check whether the current firmware is compatible
-  --dry-run  Detect and report safe changes without applying them
-  --force    Allow installation with compatibility warnings
-  --version  Show version
-  --help     Show this help
+  --profile NAME                 balanced (default), throughput, or latency
+  --flow-offloading MODE         preserve (default), off, software, or hardware
+  --check                        Check whether the current firmware is compatible
+  --dry-run                      Detect settings without applying changes
+  --force                        Allow installation with compatibility warnings
+  --version                      Show version
+  --help                         Show this help
 
-The optimizer supports OpenWrt 23.05 and later. It uses sysctl.d,
-procd startup and nftables/fw4-compatible interfaces; legacy iptables
-rules are not modified.
+Throughput/latency profiles use more CPU and may increase heat and power use.
+Flow offloading can conflict with SQM/QoS; hardware mode needs device support.
+The optimizer supports OpenWrt 23.05 and later and never edits legacy iptables rules.
 EOF
 }
 
@@ -108,6 +113,7 @@ create_backup() {
     for file in \
         /etc/sysctl.conf \
         /etc/sysctl.d/99-openwrt-performance.conf \
+        /etc/openwrt-performance.conf \
         /etc/rc.local \
         /etc/init.d/openwrt-performance \
         /etc/config/network \
@@ -122,11 +128,15 @@ create_backup() {
 set -e
 [ -f "$BACKUP_DIR/sysctl.conf" ] && cp -p "$BACKUP_DIR/sysctl.conf" /etc/sysctl.conf
 [ -f "$BACKUP_DIR/99-openwrt-performance.conf" ] && cp -p "$BACKUP_DIR/99-openwrt-performance.conf" /etc/sysctl.d/99-openwrt-performance.conf
+[ -f "$BACKUP_DIR/openwrt-performance.conf" ] && cp -p "$BACKUP_DIR/openwrt-performance.conf" /etc/openwrt-performance.conf || rm -f /etc/openwrt-performance.conf
 [ -f "$BACKUP_DIR/rc.local" ] && cp -p "$BACKUP_DIR/rc.local" /etc/rc.local
 [ -f "$BACKUP_DIR/network" ] && cp -p "$BACKUP_DIR/network" /etc/config/network
 [ -f "$BACKUP_DIR/firewall" ] && cp -p "$BACKUP_DIR/firewall" /etc/config/firewall
 [ -f "$BACKUP_DIR/openwrt-performance" ] && cp -p "$BACKUP_DIR/openwrt-performance" /etc/init.d/openwrt-performance
 /etc/init.d/openwrt-performance disable 2>/dev/null || true
+[ -f "$BACKUP_DIR/99-openwrt-performance.conf" ] || rm -f /etc/sysctl.d/99-openwrt-performance.conf
+[ -f "$BACKUP_DIR/openwrt-performance" ] || rm -f /etc/init.d/openwrt-performance
+[ -x /etc/init.d/firewall ] && /etc/init.d/firewall reload || true
 sysctl --system >/dev/null 2>&1 || true
 echo "Backup restored from $BACKUP_DIR"
 EOF
@@ -135,43 +145,68 @@ EOF
     log "Backup created: $BACKUP_DIR"
 }
 
+add_sysctl() {
+    key="$1"
+    value="$2"
+    proc_key="$(printf '%s' "$key" | tr '.' '/')"
+    [ -f "/proc/sys/$proc_key" ] || return 0
+
+    if sysctl -w "$key=$value" >/dev/null 2>&1; then
+        printf '%s=%s\n' "$key" "$value" >> "$SYSCTL_FILE"
+    else
+        print_warning "Skipped unsupported sysctl: $key"
+    fi
+}
+
 write_sysctl_config() {
     mkdir -p /etc/sysctl.d
 
-    cat > "$SYSCTL_FILE" <<'EOF'
-# Managed by OpenWrt Performance Optimizer
-# Kernel parameters are retained only when the running kernel exposes them.
-
-vm.swappiness=10
-vm.vfs_cache_pressure=50
-vm.dirty_ratio=15
-vm.dirty_background_ratio=5
-
-net.core.rmem_max=16777216
-net.core.wmem_max=16777216
-net.core.netdev_max_backlog=5000
-net.ipv4.tcp_rmem=4096 87380 16777216
-net.ipv4.tcp_wmem=4096 65536 16777216
-net.ipv4.tcp_fastopen=3
-net.ipv4.tcp_congestion_control=bbr
-net.ipv4.ip_forward=1
-net.ipv4.conf.all.forwarding=1
-net.ipv6.conf.all.forwarding=1
+    cat > "$SYSCTL_FILE" <<EOF
+# Managed by OpenWrt Performance Optimizer (profile: $PROFILE)
+# Only kernel parameters accepted on this device are stored here.
 EOF
 
-    # Apply one key at a time so unsupported parameters cannot stop the rest.
-    while IFS='=' read -r key value; do
-        [ -n "$key" ] || continue
-        case "$key" in
-            \#*|'') continue ;;
-        esac
-        proc_key="$(printf '%s' "$key" | tr '.' '/')"
-        if [ -f "/proc/sys/$proc_key" ]; then
-            sysctl -w "$key=$value" >/dev/null 2>&1 || \
-                print_warning "Skipped unsupported sysctl: $key"
-        fi
-    done < "$SYSCTL_FILE"
+    case "$PROFILE" in
+        throughput)
+            socket_max=33554432
+            backlog=8192
+            tcp_idle=0
+            read_ahead=256
+            ;;
+        latency)
+            socket_max=8388608
+            backlog=4096
+            tcp_idle=0
+            read_ahead=128
+            ;;
+        *)
+            socket_max=16777216
+            backlog=5000
+            tcp_idle=
+            read_ahead=128
+            ;;
+    esac
 
+    add_sysctl vm.swappiness 10
+    add_sysctl vm.vfs_cache_pressure 50
+    add_sysctl vm.dirty_ratio 15
+    add_sysctl vm.dirty_background_ratio 5
+    add_sysctl net.core.rmem_max "$socket_max"
+    add_sysctl net.core.wmem_max "$socket_max"
+    add_sysctl net.core.netdev_max_backlog "$backlog"
+    add_sysctl net.ipv4.tcp_rmem "4096 87380 $socket_max"
+    add_sysctl net.ipv4.tcp_wmem "4096 65536 $socket_max"
+    add_sysctl net.ipv4.tcp_fastopen 3
+    [ -z "$tcp_idle" ] || add_sysctl net.ipv4.tcp_slow_start_after_idle "$tcp_idle"
+
+    available="$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)"
+    case " $available " in
+        *" bbr "*) add_sysctl net.ipv4.tcp_congestion_control bbr ;;
+        *) print_info "BBR is not available; keeping the kernel congestion-control default" ;;
+    esac
+    add_sysctl net.core.default_qdisc fq
+
+    STORAGE_READ_AHEAD="$read_ahead"
     print_status "Kernel parameters configured in $SYSCTL_FILE"
 }
 
@@ -183,8 +218,7 @@ configure_tcp() {
             print_status "TCP BBR is active"
             ;;
         *)
-            sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
-            print_info "TCP BBR is unavailable; cubic remains in use"
+            print_info "TCP BBR is unavailable; keeping the kernel congestion-control default"
             ;;
     esac
 }
@@ -194,11 +228,8 @@ configure_cpu() {
     for governor in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
         [ -f "$governor" ] || continue
         found=1
-        if grep -q performance "$governor" 2>/dev/null; then
-            : # Some kernels expose the desired value in scaling_available_governors.
-        fi
         available="${governor%scaling_governor}scaling_available_governors"
-        if [ -f "$available" ] && grep -q performance "$available"; then
+        if [ "$PROFILE" != "balanced" ] && [ -f "$available" ] && grep -q performance "$available"; then
             printf 'performance\n' > "$governor" 2>/dev/null || true
         elif [ -f "$available" ] && grep -q schedutil "$available"; then
             printf 'schedutil\n' > "$governor" 2>/dev/null || true
@@ -210,6 +241,7 @@ configure_cpu() {
 
 configure_storage() {
     configured=0
+    read_ahead="$STORAGE_READ_AHEAD"
     for disk in /sys/block/*/queue/scheduler; do
         [ -f "$disk" ] || continue
         scheduler_file="$disk"
@@ -223,7 +255,7 @@ configure_storage() {
                 ;;
         esac
         if [ -f "${disk%scheduler}read_ahead_kb" ]; then
-            printf '128\n' > "${disk%scheduler}read_ahead_kb" 2>/dev/null || true
+            printf '%s\n' "$read_ahead" > "${disk%scheduler}read_ahead_kb" 2>/dev/null || true
         fi
     done
     [ "$configured" -eq 1 ] && print_status "Storage I/O policy configured" ||
@@ -231,12 +263,20 @@ configure_storage() {
 }
 
 install_startup_service() {
+    cat > "$PROFILE_FILE" <<EOF
+PROFILE="$PROFILE"
+EOF
+    chmod 0600 "$PROFILE_FILE"
+
     cat > "$STARTUP_FILE" <<'EOF'
 #!/bin/sh /etc/rc.common
 
 START=99
 STOP=10
 USE_PROCD=1
+
+PROFILE=balanced
+[ -r /etc/openwrt-performance.conf ] && . /etc/openwrt-performance.conf
 
 apply_settings() {
     if [ -f /proc/sys/net/ipv4/tcp_available_congestion_control ]; then
@@ -251,7 +291,7 @@ apply_settings() {
     for governor in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
         [ -f "$governor" ] || continue
         available="${governor%scaling_governor}scaling_available_governors"
-        if [ -f "$available" ] && grep -q performance "$available"; then
+        if [ "$PROFILE" != "balanced" ] && [ -f "$available" ] && grep -q performance "$available"; then
             printf 'performance\n' > "$governor" 2>/dev/null || true
         elif [ -f "$available" ] && grep -q schedutil "$available"; then
             printf 'schedutil\n' > "$governor" 2>/dev/null || true
@@ -269,6 +309,14 @@ apply_settings() {
                 printf 'none\n' > "$scheduler" 2>/dev/null || true
                 ;;
         esac
+    done
+
+    case "$PROFILE" in
+        throughput) read_ahead=256 ;;
+        *) read_ahead=128 ;;
+    esac
+    for read_ahead_file in /sys/block/*/queue/read_ahead_kb; do
+        [ -f "$read_ahead_file" ] && printf '%s\n' "$read_ahead" > "$read_ahead_file" 2>/dev/null || true
     done
 
     [ -f /etc/sysctl.d/99-openwrt-performance.conf ] &&
@@ -314,6 +362,47 @@ EOF
     print_status "Status utility: /root/openwrt-optimizer-status"
 }
 
+configure_flow_offloading() {
+    case "$FLOW_OFFLOADING" in
+        preserve)
+            print_info "Preserving existing firewall flow-offloading settings"
+            return 0
+            ;;
+        off)
+            software=0
+            hardware=0
+            ;;
+        software)
+            software=1
+            hardware=0
+            ;;
+        hardware)
+            software=1
+            hardware=1
+            ;;
+        *)
+            print_error "Invalid flow-offloading mode: $FLOW_OFFLOADING"
+            exit 2
+            ;;
+    esac
+
+    if ! command -v uci >/dev/null 2>&1 || ! uci -q get 'firewall.@defaults[0]' >/dev/null 2>&1; then
+        print_error "Cannot configure flow offloading: firewall UCI defaults are unavailable"
+        exit 1
+    fi
+
+    uci set "firewall.@defaults[0].flow_offloading=$software"
+    uci set "firewall.@defaults[0].flow_offloading_hw=$hardware"
+    uci commit firewall
+    if [ -x /etc/init.d/firewall ]; then
+        /etc/init.d/firewall reload
+    fi
+    if [ "$hardware" -eq 1 ]; then
+        print_warning "Hardware offloading requested; this target must support it and it may bypass SQM/QoS"
+    fi
+    print_status "Firewall flow offloading set to $FLOW_OFFLOADING"
+}
+
 dry_run() {
     print_info "Dry run - no persistent changes will be made"
     check_compatibility
@@ -326,9 +415,11 @@ dry_run() {
             print_status "BBR is supported by this kernel"
             ;;
         *)
-            print_warning "BBR is not available; cubic will be used"
+            print_warning "BBR is not available; the kernel congestion-control default will be kept"
             ;;
     esac
+    print_info "Selected profile: $PROFILE"
+    print_info "Flow offloading mode: $FLOW_OFFLOADING"
 
     for governor in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
         [ -f "$governor" ] || continue
@@ -355,6 +446,7 @@ main() {
     configure_cpu
     configure_storage
     install_startup_service
+    configure_flow_offloading
     create_monitoring_scripts
 
     sync
@@ -364,33 +456,56 @@ main() {
     log "Installation completed"
 }
 
-case "${1:-}" in
-    --help|-h)
-        show_help
-        exit 0
-        ;;
-    --version|-v)
-        echo "OpenWrt Performance Optimizer v$VERSION"
-        exit 0
-        ;;
-    --check)
-        check_compatibility
-        exit 0
-        ;;
-    --dry-run)
-        dry_run
-        exit 0
-        ;;
-    --force)
-        FORCE_INSTALL=1
-        main
-        ;;
-    "")
-        main
-        ;;
-    *)
-        print_error "Unknown option: $1"
-        show_help
-        exit 2
-        ;;
+ACTION=install
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --help|-h)
+            show_help
+            exit 0
+            ;;
+        --version|-v)
+            echo "OpenWrt Performance Optimizer v$VERSION"
+            exit 0
+            ;;
+        --check)
+            ACTION=check
+            ;;
+        --dry-run)
+            ACTION=dry-run
+            ;;
+        --force)
+            FORCE_INSTALL=1
+            ;;
+        --profile)
+            [ "$#" -ge 2 ] || { print_error "--profile requires a value"; exit 2; }
+            PROFILE="$2"
+            shift
+            ;;
+        --flow-offloading)
+            [ "$#" -ge 2 ] || { print_error "--flow-offloading requires a value"; exit 2; }
+            FLOW_OFFLOADING="$2"
+            shift
+            ;;
+        *)
+            print_error "Unknown option: $1"
+            show_help
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+case "$PROFILE" in
+    balanced|throughput|latency) ;;
+    *) print_error "Invalid profile: $PROFILE (choose balanced, throughput, or latency)"; exit 2 ;;
+esac
+case "$FLOW_OFFLOADING" in
+    preserve|off|software|hardware) ;;
+    *) print_error "Invalid flow-offloading mode: $FLOW_OFFLOADING"; exit 2 ;;
+esac
+
+case "$ACTION" in
+    check) check_compatibility ;;
+    dry-run) dry_run ;;
+    install) main ;;
 esac

@@ -1,69 +1,66 @@
 # OpenWrt Performance Optimizer
 
-A conservative performance optimizer for OpenWrt 23.05 through 25.12.
+A hardware-aware performance tuner for OpenWrt 23.05 through 25.12. It applies only kernel settings exposed and accepted by the running device, and backs up configuration before installation.
 
-## What it changes
+## Performance profiles
 
-- Adds supported kernel parameters through `/etc/sysctl.d/99-openwrt-performance.conf`
-- Enables TCP BBR when the running kernel provides it, otherwise retains a supported congestion algorithm
-- Uses the available CPU frequency policy (`performance` or `schedutil`)
-- Uses supported storage scheduler settings exposed by the kernel
-- Adds a procd startup service for reboot-persistent application
-- Creates `/root/openwrt-optimizer-status` for status checks
-- Creates a timestamped backup before installation
+```sh
+./install.sh --dry-run --profile throughput
+./install.sh --profile throughput
+```
 
-The installer does not flush firewall tables or install legacy iptables rules.
+| Profile | Intended use | Trade-off |
+| --- | --- | --- |
+| `balanced` (default) | General router use | Moderate socket buffers; prefers `schedutil` where available |
+| `throughput` | Bulk transfers and higher sustained traffic | Larger buffers/backlog, disables TCP slow-start-after-idle, performance CPU governor, larger storage read-ahead; may increase RAM use, heat, and power |
+| `latency` | Interactive traffic and responsive CPU scheduling | Smaller buffers than throughput, disables TCP slow-start-after-idle, performance governor; does not replace SQM for bufferbloat |
 
-## Requirements
+All profiles enable BBR only when the running kernel advertises it, and request `fq` only if the kernel accepts the qdisc setting. Unsupported sysctls are excluded from the generated persistent file. Actual gains depend on router hardware, drivers, kernel configuration, and workload.
 
-- OpenWrt 23.05 or later
-- Root access
-- 10 MB free overlay space
+## Optional flow offloading
+
+Flow offloading can improve routed throughput on supported devices. It can bypass or conflict with SQM/QoS, so the default `preserve` mode leaves existing firewall settings untouched.
+
+```sh
+./install.sh --flow-offloading software
+./install.sh --flow-offloading hardware
+./install.sh --flow-offloading off
+```
+
+Hardware offloading requires platform/driver support. Verify that firewall forwarding works as expected after enabling it. For bufferbloat control, prefer SQM and do not enable flow offloading unless you have verified they work together on your target.
 
 ## Installation
 
 ```sh
-opkg update
-opkg install curl ca-bundle
-wget -O install.sh https://raw.githubusercontent.com/Ahmad10611/openwrt-performance-optimizer/main/install.sh
-chmod 700 install.sh
+./install.sh --dry-run
 ./install.sh
 ```
 
-Use a dry run first:
+Use the status utility after installation:
 
 ```sh
-./install.sh --dry-run
-```
-
-Check firmware compatibility:
-
-```sh
-./install.sh --check
+/root/openwrt-optimizer-status
+sysctl net.ipv4.tcp_congestion_control
+cat /proc/sys/net/ipv4/tcp_available_congestion_control
 ```
 
 ## Options
 
 ```text
---check     Check whether the current firmware is supported
---dry-run   Report compatible optimizations without applying changes
---force     Bypass the older-release compatibility guard
---version   Print the script version
---help      Print command help
+--profile balanced|throughput|latency
+--flow-offloading preserve|off|software|hardware
+--check
+--dry-run
+--force
+--version
+--help
 ```
 
-## Verify
-
-```sh
-/root/openwrt-optimizer-status
-cat /proc/sys/net/ipv4/tcp_available_congestion_control
-sysctl net.ipv4.tcp_congestion_control
-sysctl --system
-```
+Settings are stored in `/etc/sysctl.d/99-openwrt-performance.conf` and `/etc/openwrt-performance.conf`, with a procd service applying supported CPU/storage settings after boot. Firewall changes are made only when `--flow-offloading` is explicitly supplied.
 
 ## Rollback
 
-Each installation creates a restore script under `/root/`:
+Every installation creates a timestamped backup directory under `/root/` with a `restore.sh` script:
 
 ```sh
 ls -d /root/backup-openwrt-optimizer-*
